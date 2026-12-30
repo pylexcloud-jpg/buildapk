@@ -15,18 +15,19 @@ jobs:
   qwen-worker:
     name: Qwen 7B AI Worker
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 60
 
     env:
       WS_TOKEN: ${{ secrets.WS_TOKEN }}
       WS_URL: wss://craftersgpt.wispbyte.app/ai-bridge
       AI_MODEL: qwen2.5:7b
+      OLLAMA_HOST: 127.0.0.1:11434
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Node.js
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -34,28 +35,59 @@ jobs:
       - name: Install Ollama
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
+          ollama --version
 
       - name: Start Ollama
+        shell: bash
         run: |
+          set -e
+
           ollama serve > ollama.log 2>&1 &
-          for i in {1..60}; do
-            if curl -fsS http://127.0.0.1:11434/api/tags > /dev/null; then
-              echo "Ollama is ready"
+          OLLAMA_PID=$!
+
+          echo "Waiting for Ollama..."
+
+          READY=false
+
+          for i in {1..90}; do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
+              READY=true
               break
             fi
+
+            if ! kill -0 "$OLLAMA_PID" 2>/dev/null; then
+              echo "Ollama process stopped!"
+              cat ollama.log
+              exit 1
+            fi
+
             sleep 2
           done
-          curl -fsS http://127.0.0.1:11434/api/tags > /dev/null
+
+          if [ "$READY" != "true" ]; then
+            echo "Ollama failed to start!"
+            cat ollama.log
+            exit 1
+          fi
+
+          echo "Ollama is ready!"
 
       - name: Download Qwen 7B
         run: |
           ollama pull "$AI_MODEL"
+
+      - name: Verify model
+        run: |
+          echo "Testing Qwen..."
+          ollama run "$AI_MODEL" "Reply with exactly: Hello, I am ready."
+          echo "Model test completed."
 
       - name: Install WebSocket dependency
         run: |
           npm install --no-save ws
 
       - name: Create AI bridge
+        shell: bash
         run: |
           cat > bridge.cjs <<'EOF'
           const WebSocket = require("ws");
@@ -70,6 +102,7 @@ jobs:
 
           let reconnectDelay = 3000;
           let stopping = false;
+          let ws;
 
           async function yourModel(prompt) {
             const response = await fetch(
@@ -105,7 +138,55 @@ jobs:
             }
 
             const data = await response.json();
-            return data.message?.content || "";
+
+            if (!data.message?.content) {
+              throw new Error("Ollama returned an empty response");
+            }
+
+            return data.message.content;
+          }
+
+          let processing = false;
+          const queue = [];
+
+          async function processQueue(socket) {
+            if (processing) return;
+            processing = true;
+
+            try {
+              while (queue.length && socket.readyState === WebSocket.OPEN) {
+                const request = queue.shift();
+
+                try {
+                  console.log("Processing request:", request.id);
+
+                  const text = await yourModel(request.prompt);
+
+                  if (socket.readyState === WebSocket.OPEN) {
+                    socket.send(JSON.stringify({
+                      type: "response",
+                      id: request.id,
+                      text
+                    }));
+                  }
+                } catch (error) {
+                  console.error("Inference error:", error.message);
+
+                  if (socket.readyState === WebSocket.OPEN) {
+                    socket.send(JSON.stringify({
+                      type: "error",
+                      id: request.id,
+                      error: error.message
+                    }));
+                  }
+                }
+              }
+            } finally {
+              processing = false;
+              if (queue.length && socket.readyState === WebSocket.OPEN) {
+                processQueue(socket);
+              }
+            }
           }
 
           function connect() {
@@ -113,21 +194,18 @@ jobs:
 
             console.log("Connecting to AI server...");
 
-            const ws = new WebSocket(WS_URL, {
+            ws = new WebSocket(WS_URL, {
               headers: {
                 Authorization: `Bearer ${WS_TOKEN}`
               }
             });
 
-            let connected = false;
-
             ws.on("open", () => {
-              connected = true;
               reconnectDelay = 3000;
               console.log("Connected to AI server");
             });
 
-            ws.on("message", async raw => {
+            ws.on("message", raw => {
               let request;
 
               try {
@@ -137,42 +215,22 @@ jobs:
                 return;
               }
 
-              const { type, id, prompt } = request;
+              if (request.type !== "request") return;
 
-              if (type !== "request") return;
-
-              if (typeof prompt !== "string" || !id) {
+              if (
+                !request.id ||
+                typeof request.prompt !== "string"
+              ) {
                 ws.send(JSON.stringify({
                   type: "error",
-                  id,
+                  id: request.id || null,
                   error: "Invalid request"
                 }));
                 return;
               }
 
-              console.log(`Processing request: ${id}`);
-
-              try {
-                const text = await yourModel(prompt);
-
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify({
-                    type: "response",
-                    id,
-                    text
-                  }));
-                }
-              } catch (error) {
-                console.error("Inference failed:", error.message);
-
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify({
-                    type: "error",
-                    id,
-                    error: error.message
-                  }));
-                }
-              }
+              queue.push(request);
+              processQueue(ws);
             });
 
             ws.on("error", error => {
@@ -184,22 +242,24 @@ jobs:
 
               if (!stopping) {
                 setTimeout(connect, reconnectDelay);
-                reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+                reconnectDelay = Math.min(
+                  reconnectDelay * 2,
+                  30000
+                );
               }
             });
           }
 
           connect();
 
-          process.on("SIGTERM", () => {
+          function shutdown() {
             stopping = true;
+            if (ws) ws.close();
             process.exit(0);
-          });
+          }
 
-          process.on("SIGINT", () => {
-            stopping = true;
-            process.exit(0);
-          });
+          process.on("SIGTERM", shutdown);
+          process.on("SIGINT", shutdown);
           EOF
 
       - name: Start Qwen WebSocket worker
