@@ -1,0 +1,207 @@
+
+name: CraftersGPT Qwen 7B Worker
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: craftersgpt-qwen-worker
+  cancel-in-progress: false
+
+jobs:
+  qwen-worker:
+    name: Qwen 7B AI Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    env:
+      WS_TOKEN: ${{ secrets.WS_TOKEN }}
+      WS_URL: wss://craftersgpt.wispbyte.app/ai-bridge
+      AI_MODEL: qwen2.5:7b
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama
+        run: |
+          ollama serve > ollama.log 2>&1 &
+          for i in {1..60}; do
+            if curl -fsS http://127.0.0.1:11434/api/tags > /dev/null; then
+              echo "Ollama is ready"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:11434/api/tags > /dev/null
+
+      - name: Download Qwen 7B
+        run: |
+          ollama pull "$AI_MODEL"
+
+      - name: Install WebSocket dependency
+        run: |
+          npm install --no-save ws
+
+      - name: Create AI bridge
+        run: |
+          cat > bridge.cjs <<'EOF'
+          const WebSocket = require("ws");
+
+          const WS_URL = process.env.WS_URL;
+          const WS_TOKEN = process.env.WS_TOKEN;
+          const MODEL = process.env.AI_MODEL || "qwen2.5:7b";
+
+          if (!WS_TOKEN) {
+            throw new Error("Missing WS_TOKEN secret");
+          }
+
+          let reconnectDelay = 3000;
+          let stopping = false;
+
+          async function yourModel(prompt) {
+            const response = await fetch(
+              "http://127.0.0.1:11434/api/chat",
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                  model: MODEL,
+                  messages: [
+                    {
+                      role: "user",
+                      content: prompt
+                    }
+                  ],
+                  stream: false,
+                  options: {
+                    num_ctx: 4096,
+                    temperature: 0.7
+                  },
+                  keep_alive: "10m"
+                }),
+                signal: AbortSignal.timeout(300000)
+              }
+            );
+
+            if (!response.ok) {
+              throw new Error(
+                `Ollama HTTP ${response.status}: ${await response.text()}`
+              );
+            }
+
+            const data = await response.json();
+            return data.message?.content || "";
+          }
+
+          function connect() {
+            if (stopping) return;
+
+            console.log("Connecting to AI server...");
+
+            const ws = new WebSocket(WS_URL, {
+              headers: {
+                Authorization: `Bearer ${WS_TOKEN}`
+              }
+            });
+
+            let connected = false;
+
+            ws.on("open", () => {
+              connected = true;
+              reconnectDelay = 3000;
+              console.log("Connected to AI server");
+            });
+
+            ws.on("message", async raw => {
+              let request;
+
+              try {
+                request = JSON.parse(raw.toString());
+              } catch {
+                console.error("Invalid JSON received");
+                return;
+              }
+
+              const { type, id, prompt } = request;
+
+              if (type !== "request") return;
+
+              if (typeof prompt !== "string" || !id) {
+                ws.send(JSON.stringify({
+                  type: "error",
+                  id,
+                  error: "Invalid request"
+                }));
+                return;
+              }
+
+              console.log(`Processing request: ${id}`);
+
+              try {
+                const text = await yourModel(prompt);
+
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({
+                    type: "response",
+                    id,
+                    text
+                  }));
+                }
+              } catch (error) {
+                console.error("Inference failed:", error.message);
+
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({
+                    type: "error",
+                    id,
+                    error: error.message
+                  }));
+                }
+              }
+            });
+
+            ws.on("error", error => {
+              console.error("WebSocket error:", error.message);
+            });
+
+            ws.on("close", () => {
+              console.log("Disconnected from AI server");
+
+              if (!stopping) {
+                setTimeout(connect, reconnectDelay);
+                reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+              }
+            });
+          }
+
+          connect();
+
+          process.on("SIGTERM", () => {
+            stopping = true;
+            process.exit(0);
+          });
+
+          process.on("SIGINT", () => {
+            stopping = true;
+            process.exit(0);
+          });
+          EOF
+
+      - name: Start Qwen WebSocket worker
+        run: |
+          node bridge.cjs
