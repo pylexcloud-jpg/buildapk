@@ -19,7 +19,7 @@ jobs:
     env:
       WS_TOKEN: ${{ secrets.WS_TOKEN }}
       WS_URL: wss://craftersgpt.wispbyte.app/ai-bridge
-      AI_MODEL: qwen2.5:0.5b
+      AI_MODEL: qwen3.5:2b
 
     steps:
       - name: Checkout repository
