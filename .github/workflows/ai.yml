@@ -1,5 +1,5 @@
 
-name: CraftersGPT Small AI Worker
+name: Qwen3 Embedding Test
 
 on:
   workflow_dispatch:
@@ -7,29 +7,15 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: craftersgpt-qwen-worker
-  cancel-in-progress: false
-
 jobs:
-  qwen-worker:
+  embedding-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
 
     env:
-      WS_TOKEN: ${{ secrets.WS_TOKEN }}
-      WS_URL: wss://craftersgpt.wispbyte.app/ai-bridge
-      AI_MODEL: qwen3.5:2b
+      MODEL: qwen3-embedding:0.6b
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
       - name: Install Ollama
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
@@ -37,8 +23,6 @@ jobs:
       - name: Start Ollama
         shell: bash
         run: |
-          export OLLAMA_CONTEXT_LENGTH=32768
-
           ollama serve > ollama.log 2>&1 &
           OLLAMA_PID=$!
 
@@ -46,7 +30,7 @@ jobs:
 
           READY=false
 
-          for i in {1..90}; do
+          for i in {1..60}; do
             if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
               READY=true
               break
@@ -65,216 +49,74 @@ jobs:
             exit 1
           fi
 
-          echo "Ollama is ready!"
+          echo "Ollama is running!"
 
-      - name: Download AI model
+      - name: Download embedding model
         run: |
-          ollama pull "$AI_MODEL"
+          ollama pull "$MODEL"
 
-      - name: Test AI model
+      - name: Generate embedding
+        shell: bash
         run: |
-          ollama run "$AI_MODEL" "Reply with exactly: Hello!"
-
-      - name: Install WebSocket
-        run: |
-          npm install --no-save ws
-
-      - name: Create AI bridge
-        run: |
-          cat > bridge.cjs <<'EOF'
-          const WebSocket = require("ws");
-
-          const WS_URL = process.env.WS_URL;
-          const WS_TOKEN = process.env.WS_TOKEN;
-          const MODEL = process.env.AI_MODEL;
-
-          if (!WS_TOKEN) {
-            throw new Error("Missing WS_TOKEN");
+          cat > request.json <<'EOF'
+          {
+            "model": "qwen3-embedding:0.6b",
+            "input": "Golem Sword is a weapon in CraftersMC. It can be obtained through gameplay and used by players to fight enemies. It is an important Minecraft item."
           }
-
-          let reconnectDelay = 3000;
-          let stopping = false;
-          let socket;
-          let processing = false;
-          const queue = [];
-
-          async function yourModel(prompt) {
-            const response = await fetch(
-              "http://127.0.0.1:11434/api/chat",
-              {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                  model: MODEL,
-                  messages: [
-                    {
-                      role: "user",
-                      content: prompt
-                    }
-                  ],
-                  stream: false,
-                  options: {
-                    num_ctx: 32768,
-                    num_predict: 2048,
-                    temperature: 0.7
-                  },
-                  keep_alive: "10m"
-                }),
-                signal: AbortSignal.timeout(300000)
-              }
-            );
-
-            const raw = await response.text();
-
-            let data;
-
-            try {
-              data = JSON.parse(raw);
-            } catch {
-              throw new Error(
-                `Invalid Ollama response: ${raw.slice(0, 1000)}`
-              );
-            }
-
-            if (!response.ok) {
-              throw new Error(
-                `Ollama HTTP ${response.status}: ${data.error || raw}`
-              );
-            }
-
-            return (
-              data.message?.content ||
-              data.message?.thinking ||
-              ""
-            );
-          }
-
-          async function processQueue(ws) {
-            if (processing) return;
-
-            processing = true;
-
-            try {
-              while (
-                queue.length &&
-                ws.readyState === WebSocket.OPEN
-              ) {
-                const request = queue.shift();
-
-                try {
-                  console.log("Processing:", request.id);
-
-                  const text = await yourModel(request.prompt);
-
-                  if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({
-                      type: "response",
-                      id: request.id,
-                      text
-                    }));
-                  }
-                } catch (error) {
-                  console.error(error.message);
-
-                  if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({
-                      type: "error",
-                      id: request.id,
-                      error: error.message
-                    }));
-                  }
-                }
-              }
-            } finally {
-              processing = false;
-
-              if (
-                queue.length &&
-                ws.readyState === WebSocket.OPEN
-              ) {
-                processQueue(ws);
-              }
-            }
-          }
-
-          function connect() {
-            if (stopping) return;
-
-            console.log("Connecting to AI server...");
-
-            socket = new WebSocket(WS_URL, {
-              headers: {
-                Authorization: `Bearer ${WS_TOKEN}`
-              }
-            });
-
-            socket.on("open", () => {
-              reconnectDelay = 3000;
-              console.log("Connected to AI server");
-            });
-
-            socket.on("message", raw => {
-              let request;
-
-              try {
-                request = JSON.parse(raw.toString());
-              } catch {
-                console.error("Invalid JSON");
-                return;
-              }
-
-              if (request.type !== "request") return;
-
-              if (
-                !request.id ||
-                typeof request.prompt !== "string"
-              ) {
-                socket.send(JSON.stringify({
-                  type: "error",
-                  id: request.id || null,
-                  error: "Invalid request"
-                }));
-                return;
-              }
-
-              queue.push(request);
-              processQueue(socket);
-            });
-
-            socket.on("error", error => {
-              console.error("WebSocket:", error.message);
-            });
-
-            socket.on("close", () => {
-              console.log("Disconnected");
-
-              if (!stopping) {
-                setTimeout(connect, reconnectDelay);
-
-                reconnectDelay = Math.min(
-                  reconnectDelay * 2,
-                  30000
-                );
-              }
-            });
-          }
-
-          connect();
-
-          function shutdown() {
-            stopping = true;
-
-            if (socket) socket.close();
-
-            process.exit(0);
-          }
-
-          process.on("SIGTERM", shutdown);
-          process.on("SIGINT", shutdown);
           EOF
 
-      - name: Start AI worker
+          echo "Generating embedding..."
+
+          HTTP_CODE=$(curl -sS \
+            -o response.json \
+            -w "%{http_code}" \
+            -X POST http://127.0.0.1:11434/api/embed \
+            -H "Content-Type: application/json" \
+            --data-binary @request.json)
+
+          echo "HTTP Status: $HTTP_CODE"
+
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "Embedding request failed:"
+            cat response.json
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json
+
+          with open("response.json", "r") as f:
+              data = json.load(f)
+
+          embeddings = data.get("embeddings", [])
+
+          if not embeddings:
+              print("ERROR: No embeddings returned!")
+              print(json.dumps(data, indent=2))
+              raise SystemExit(1)
+
+          vector = embeddings[0]
+
+          print("\n========================================")
+          print("       QWEN3 EMBEDDING RESULT")
+          print("========================================")
+
+          print(f"\nModel: qwen3-embedding:0.6b")
+          print(f"Vector dimensions: {len(vector)}")
+          print(f"Total vectors: {len(embeddings)}")
+
+          print("\nFULL EMBEDDING VECTOR:")
+          print(json.dumps(vector))
+
+          print("\n========================================")
+          print("EMBEDDING GENERATION SUCCESSFUL!")
+          print("========================================")
+          PY
+
+      - name: Show Ollama logs on failure
+        if: failure()
         run: |
-          node bridge.cjs
+          echo "Ollama logs:"
+          cat ollama.log || true
+          echo "API response:"
+          cat response.json || true
