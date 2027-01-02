@@ -125,7 +125,7 @@ jobs:
           const RULES = `You are a helpful, friendly coding assistant working in a project folder. Reply with ONE JSON object.
           For greetings, questions or discussion, answer at once with type "final": talk naturally, directly and honestly, using markdown. Use tools only when the task needs the files or commands.
           For coding tasks: look at the files first, make one small step at a time, run or check your work, then explain briefly what changed. If the request is unclear, ask one question. If you are unsure or something failed, say so.
-          To act: {"type":"tool_call","tool":"write_file","arguments":{"path":"index.html","content":"<h1>Hi</h1>"},"message":"what you are doing"}
+          To act: {"type":"tool_call","tool":"write_file","arguments":{"path":"FILE_NAME","content":"FILE_TEXT"},"message":"what you are doing"}
           When finished: {"type":"final","tool":"none","arguments":{},"message":"summary for the user (markdown)"}
           Tools (arguments): list_files; read_file(path); write_file(path,content); edit_file(path,old,new); delete_file(path); create_directory(path); search_files(query); get_file_info(path); run_command(command); install_dependencies; build_project; create_zip.
           Never ask about details you can choose yourself: pick sensible defaults and do it. To make a file you MUST call write_file; showing code in a message does not create it.
@@ -136,7 +136,7 @@ jobs:
           async function sync() {
             const url = BASE + '/worker/tasks/' + task.taskId + '/files';
             for (let i = 0; i < 5; i++) {
-              const r = await fetch(url, { method: 'POST', headers: auth, body: zip() }).catch(() => null);
+              const r = await fetch(url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/zip' }, body: zip() }).catch(() => null);
               if (r?.ok) return;
               await new Promise(s => setTimeout(s, 3000 * (i + 1)));
             }
@@ -152,13 +152,17 @@ jobs:
               if (e.isDirectory) continue;
               const p = safe(e.entryName); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, e.getData());
             }
-            const first = { role: 'user', content: RULES + '\n\nEarlier conversation:\n' + task.history + '\n\nFiles:\n' + tools.list_files().output.slice(0, 2000) + '\n\nTask: ' + task.prompt };
+            const first = { role: 'user', content: RULES + '\n\nEarlier conversation:\n' + task.history + '\n\nFiles:\n' + tools.list_files().output.slice(0, 2000) + '\n\nTask: ' + task.prompt + (task.files || []).map(f => {
+              try { return '\n\nThe user is referring to this attached file, ' + f + ':\n' + fs.readFileSync(safe(f), 'utf8').slice(0, 2500); } catch { return ''; }
+            }).join('').slice(0, 6000) };
             const log = [];
+            const greeting = /^\s*(hi+|hello|hey|yo|thanks|thank you)[\s!.?]*$/i.test(task.prompt);
+            const chatOnly = { ...format, properties: { ...format.properties, type: { enum: ['final'] }, tool: { enum: ['none'] } } };
             let changed = false, nudges = 0;
             const wants = /\b(create|make|write|add|edit|fix|build|update|generate)\b/i.test(task.prompt);
             for (let step = 0; step < 20 && !cancelled; step++) {
               const res = await fetch('http://localhost:11434/api/chat', { method: 'POST', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(280000)]),
-                body: JSON.stringify({ model: process.env.MODEL, stream: false, format, messages: [first, ...log.slice(-6)], options: { num_ctx: 8192, num_predict: 3000, temperature: 0.1 } }) });
+                body: JSON.stringify({ model: process.env.MODEL, stream: false, format: greeting ? chatOnly : format, messages: [first, ...log.slice(-6)], options: { num_ctx: 8192, num_predict: 3000, temperature: 0.1 } }) });
               if (!res.ok) throw new Error('Ollama: ' + await res.text());
               const raw = (await res.json()).message.content;
               let call, out;
