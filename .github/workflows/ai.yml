@@ -128,6 +128,8 @@ jobs:
           To act: {"type":"tool_call","tool":"write_file","arguments":{"path":"index.html","content":"<h1>Hi</h1>"},"message":"what you are doing"}
           When finished: {"type":"final","tool":"none","arguments":{},"message":"summary for the user (markdown)"}
           Tools (arguments): list_files; read_file(path); write_file(path,content); edit_file(path,old,new); delete_file(path); create_directory(path); search_files(query); get_file_info(path); run_command(command); install_dependencies; build_project; create_zip.
+          Never ask about details you can choose yourself: pick sensible defaults and do it. To make a file you MUST call write_file; showing code in a message does not create it.
+          Example task "make add.js" -> first reply {"type":"tool_call","tool":"write_file","arguments":{"path":"add.js","content":"console.log(2 + 3);"},"message":"Creating add.js"}
           Read a file before editing it. Write complete files. If a command fails, read the error and fix it. Never claim work you did not do. Commands have Node 22 and Python 3.`;
 
           const send = m => { const s = JSON.stringify({ ...m, workerId, taskId: task.taskId }); ws?.readyState === 1 ? ws.send(s) : outbox.push(s); };
@@ -152,6 +154,8 @@ jobs:
             }
             const first = { role: 'user', content: RULES + '\n\nEarlier conversation:\n' + task.history + '\n\nFiles:\n' + tools.list_files().output.slice(0, 2000) + '\n\nTask: ' + task.prompt };
             const log = [];
+            let changed = false, nudges = 0;
+            const wants = /\b(create|make|write|add|edit|fix|build|update|generate)\b/i.test(task.prompt);
             for (let step = 0; step < 20 && !cancelled; step++) {
               const res = await fetch('http://localhost:11434/api/chat', { method: 'POST', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(280000)]),
                 body: JSON.stringify({ model: process.env.MODEL, stream: false, format, messages: [first, ...log.slice(-6)], options: { num_ctx: 8192, num_predict: 3000, temperature: 0.1 } }) });
@@ -159,11 +163,21 @@ jobs:
               const raw = (await res.json()).message.content;
               let call, out;
               try { call = JSON.parse(raw); } catch { call = null; }
-              if (call?.type === 'final') return call.message;
+              if (call?.type === 'final') {
+                if (changed || nudges >= 3 || !(wants || call.message.includes('```'))) {
+                  return !changed && wants ? '**No files were changed.**\n\n' + call.message : call.message;
+                }
+                nudges++;
+                log.push({ role: 'assistant', content: raw.slice(0, 2500) }, { role: 'user', content: 'No file has been changed yet. If the task needs a file, call write_file or edit_file now.' });
+                continue;
+              }
               if (call?.type !== 'tool_call' || !Object.hasOwn(tools, call.tool)) out = { success: false, output: 'Invalid reply. Send one complete, shorter JSON object.' };
               else {
+                const target = String(call.arguments?.path || call.arguments?.command || call.arguments?.query || '');
+                send({ type: 'status', tool: call.tool, target });
                 try { out = await tools[call.tool](call.arguments || {}); } catch (e) { out = { success: false, output: e.message }; }
-                send({ type: 'event', text: (out.success ? '✓ ' : '✗ ') + call.tool + ' ' + (call.arguments?.path || call.arguments?.command || '') + (out.success ? '' : '\n' + String(out.output).slice(-600)) });
+                if (out.success && /^(write_file|edit_file|delete_file|create_directory|run_command|create_zip)$/.test(call.tool)) changed = true;
+                send({ type: 'event', tool: call.tool, target, ok: out.success, text: String(out.output).slice(-1500) });
                 await sync();
               }
               log.push({ role: 'assistant', content: raw.slice(0, 2500) }, { role: 'user', content: JSON.stringify({ type: 'tool_result', tool: call?.tool, ...out }).slice(0, 5500) });
