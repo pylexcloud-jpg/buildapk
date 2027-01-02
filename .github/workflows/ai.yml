@@ -1,122 +1,184 @@
-
-name: Qwen3 Embedding Test
-
-on:
-  workflow_dispatch:
-
+name: coding-worker
+on: workflow_dispatch
 permissions:
-  contents: read
-
+  contents: write
 jobs:
-  embedding-test:
+  work:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    env:
-      MODEL: qwen3-embedding:0.6b
-
+    timeout-minutes: 40
     steps:
-      - name: Install Ollama
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install Ollama and load model
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: model-gemma2-2b
+          OLLAMA_MODELS: /tmp/models
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
+          sudo systemctl stop ollama || true
+          mkdir -p /tmp/models /tmp/cache && cd /tmp/cache
 
-      - name: Start Ollama
-        shell: bash
-        run: |
-          ollama serve > ollama.log 2>&1 &
-          OLLAMA_PID=$!
-
-          echo "Waiting for Ollama..."
-
-          READY=false
-
-          for i in {1..60}; do
-            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-              READY=true
-              break
-            fi
-
-            if ! kill -0 "$OLLAMA_PID" 2>/dev/null; then
-              cat ollama.log
-              exit 1
-            fi
-
-            sleep 2
-          done
-
-          if [ "$READY" != "true" ]; then
-            cat ollama.log
-            exit 1
+          # SHA256SUMS is uploaded last, so its presence means the upload finished.
+          HIT=no
+          if gh release download "$TAG" --dir . && sha256sum -c SHA256SUMS; then
+            awk '{print $2}' SHA256SUMS | xargs cat | tar -xf - -C /tmp/models && HIT=yes
           fi
+          rm -f /tmp/cache/*
 
-          echo "Ollama is running!"
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 30); do curl -sf localhost:11434 && break; sleep 2; done
 
-      - name: Download embedding model
+          if [ "$HIT" = no ] || ! ollama list | grep -q gemma2:2b; then
+            ollama pull gemma2:2b
+            tar -C /tmp/models -cf - . | split -b 1900M -d - model.tar.part-
+            sha256sum model.tar.part-* > SHA256SUMS
+            gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Cached model" --latest=false || true
+            gh release delete-asset "$TAG" SHA256SUMS --yes 2>/dev/null || true
+            { gh release upload "$TAG" model.tar.part-* --clobber && gh release upload "$TAG" SHA256SUMS --clobber; } || echo "::warning::Model cache upload failed"
+            rm -f /tmp/cache/*
+          fi
+          ollama list | grep gemma2:2b
+          docker pull -q node:22-bookworm
+      - name: Run worker
+        env:
+          WS_TOKEN: ${{ secrets.WS_TOKEN }}
+          BASE: https://gen1-litepages.wisp.uno
         run: |
-          ollama pull "$MODEL"
+          mkdir /tmp/worker && cd /tmp/worker && npm i --silent ws@8 adm-zip@0.5
+          cat > worker.js <<'EOF'
+          const fs = require('fs'), path = require('path'), { execFile } = require('child_process');
+          const WebSocket = require('ws'), Zip = require('adm-zip');
+          const BASE = process.env.BASE.replace(/\/$/, ''), auth = { Authorization: 'Bearer ' + process.env.WS_TOKEN };
+          const workerId = require('crypto').randomUUID(), W = '/tmp/workspace';
+          let ws, task, cancelled = false, result, outbox = [];
 
-      - name: Generate embedding
-        shell: bash
-        run: |
-          cat > request.json <<'EOF'
-          {
-            "model": "qwen3-embedding:0.6b",
-            "input": "Golem Sword is a weapon in CraftersMC. It can be obtained through gameplay and used by players to fight enemies. It is an important Minecraft item."
+          // Reject traversal and symlinks (a sandboxed command could plant one).
+          function safe(p = '.') {
+            const full = path.resolve(W, String(p));
+            if (full !== W && !full.startsWith(W + '/')) throw new Error('Path outside workspace');
+            let cur = W;
+            for (const part of path.relative(W, full).split('/').filter(Boolean)) {
+              cur = path.join(cur, part);
+              if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Symlinks not allowed');
+            }
+            return full;
           }
+          const walk = (d = W) => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => {
+            if (['node_modules', '.git', '.gradle'].includes(e.name)) return [];
+            const p = path.join(d, e.name);
+            return e.isDirectory() ? walk(p) : e.isFile() ? [path.relative(W, p)] : [];
+          });
+          function zip(skip) {
+            const z = new Zip();
+            for (const f of walk()) if (f !== skip) z.addFile(f, fs.readFileSync(path.join(W, f)));
+            return z.toBuffer();
+          }
+          // Commands run in a container that sees only the workspace, never the token.
+          const run = cmd => new Promise(res => {
+            const name = 'job' + Date.now();
+            execFile('docker', ['run', '--rm', '--name', name, '--memory=4g', '--pids-limit=512', '--cap-drop=ALL',
+              '--user', process.getuid() + ':' + process.getgid(), '-e', 'HOME=/tmp', '-v', W + ':/w', '-w', '/w',
+              'node:22-bookworm', 'timeout', '180', 'sh', '-c', String(cmd)],
+              { timeout: 200000, maxBuffer: 5e6 }, (err, out, errOut) => {
+                if (err?.killed) execFile('docker', ['rm', '-f', name], () => {});
+                res({ success: !err, output: (out + errOut).slice(-2000) });
+              });
+          });
+          const ok = output => ({ success: true, output });
+          const tools = {
+            list_files: () => ok(walk().slice(0, 200).join('\n') || '(empty)'),
+            read_file: a => ok(fs.readFileSync(safe(a.path), 'utf8').slice(0, 5000)),
+            write_file: a => { const p = safe(a.path); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, String(a.content ?? '')); return ok('written'); },
+            edit_file: a => {
+              const p = safe(a.path), s = fs.readFileSync(p, 'utf8');
+              if (!a.old || s.split(a.old).length !== 2) throw new Error('"old" must match exactly once');
+              fs.writeFileSync(p, s.replace(a.old, () => String(a.new ?? ''))); return ok('edited');
+            },
+            delete_file: a => {
+              if (!/^confirm delete/i.test(task.prompt)) throw new Error('Not allowed. Finish by asking the user to reply "confirm delete <file>".');
+              fs.rmSync(safe(a.path)); return ok('deleted');
+            },
+            create_directory: a => { fs.mkdirSync(safe(a.path), { recursive: true }); return ok('created'); },
+            search_files: a => ok(walk().flatMap(f => fs.readFileSync(safe(f), 'utf8').split('\n')
+              .map((l, i) => a.query && l.includes(a.query) ? f + ':' + (i + 1) + ': ' + l.slice(0, 150) : null).filter(Boolean)).slice(0, 40).join('\n') || 'no matches'),
+            get_file_info: a => { const s = fs.statSync(safe(a.path)); return ok({ size: s.size, modified: s.mtime, directory: s.isDirectory() }); },
+            run_command: a => /\brm\b|-delete\b|git\s+(clean|reset)/.test(a.command) && !/^confirm delete/i.test(task.prompt)
+              ? { success: false, output: 'Destructive command blocked. Ask the user to reply "confirm delete".' } : run(a.command),
+            install_dependencies: () => run(fs.existsSync(safe('package.json')) ? 'npm install' : 'pip install --user --break-system-packages -r requirements.txt'),
+            build_project: () => run(fs.existsSync(safe('package.json')) ? 'npm run build' : 'python3 -m compileall -q .'),
+            create_zip: () => { fs.writeFileSync(safe('project.zip'), zip('project.zip')); return ok('project.zip created'); }
+          };
+
+          const S = { type: 'string' };
+          const format = { type: 'object', required: ['type', 'tool', 'arguments', 'message'], properties: {
+            type: { enum: ['tool_call', 'final'] }, tool: { enum: [...Object.keys(tools), 'none'] },
+            arguments: { type: 'object', properties: { path: S, content: S, old: S, new: S, command: S, query: S } }, message: S } };
+          const RULES = `You are a coding agent working in a project folder. Reply with ONE JSON object.
+          To act: {"type":"tool_call","tool":"write_file","arguments":{"path":"index.html","content":"<h1>Hi</h1>"},"message":"what you are doing"}
+          When finished: {"type":"final","tool":"none","arguments":{},"message":"summary for the user (markdown)"}
+          Tools (arguments): list_files; read_file(path); write_file(path,content); edit_file(path,old,new); delete_file(path); create_directory(path); search_files(query); get_file_info(path); run_command(command); install_dependencies; build_project; create_zip.
+          Read a file before editing it. Write complete files. If a command fails, read the error and fix it. Never claim work you did not do. Commands have Node 22 and Python 3.`;
+
+          const send = m => { const s = JSON.stringify({ ...m, workerId, taskId: task.taskId }); ws?.readyState === 1 ? ws.send(s) : outbox.push(s); };
+          async function sync() {
+            const url = BASE + '/worker/tasks/' + task.taskId + '/files';
+            for (let i = 0; i < 5; i++) {
+              const r = await fetch(url, { method: 'POST', headers: auth, body: zip() }).catch(() => null);
+              if (r?.ok) return;
+              await new Promise(s => setTimeout(s, 3000 * (i + 1)));
+            }
+            throw new Error('Could not upload files to server');
+          }
+          async function agent() {
+            const r = await fetch(BASE + '/worker/tasks/' + task.taskId + '/files', { headers: auth });
+            if (!r.ok) throw new Error('Download failed ' + r.status);
+            fs.mkdirSync(W, { recursive: true });
+            for (const e of new Zip(Buffer.from(await r.arrayBuffer())).getEntries()) {
+              if (e.isDirectory) continue;
+              const p = safe(e.entryName); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, e.getData());
+            }
+            const first = { role: 'user', content: RULES + '\n\nEarlier conversation:\n' + task.history + '\n\nFiles:\n' + tools.list_files().output.slice(0, 2000) + '\n\nTask: ' + task.prompt };
+            const log = [];
+            for (let step = 0; step < 20 && !cancelled; step++) {
+              const res = await fetch('http://localhost:11434/api/chat', { method: 'POST', signal: AbortSignal.timeout(280000),
+                body: JSON.stringify({ model: 'gemma2:2b', stream: false, format, messages: [first, ...log.slice(-6)], options: { num_ctx: 8192, num_predict: 3000, temperature: 0.1 } }) });
+              if (!res.ok) throw new Error('Ollama: ' + await res.text());
+              const raw = (await res.json()).message.content;
+              let call, out;
+              try { call = JSON.parse(raw); } catch { call = null; }
+              if (call?.type === 'final') return call.message;
+              if (call?.type !== 'tool_call' || !Object.hasOwn(tools, call.tool)) out = { success: false, output: 'Invalid reply. Send one complete, shorter JSON object.' };
+              else {
+                try { out = await tools[call.tool](call.arguments || {}); } catch (e) { out = { success: false, output: e.message }; }
+                send({ type: 'event', text: (out.success ? '✓ ' : '✗ ') + call.tool + ' ' + (call.arguments?.path || call.arguments?.command || '') + (out.success ? '' : '\n' + String(out.output).slice(-600)) });
+                await sync();
+              }
+              log.push({ role: 'assistant', content: raw.slice(0, 2500) }, { role: 'user', content: JSON.stringify({ type: 'tool_result', tool: call?.tool, ...out }).slice(0, 5500) });
+            }
+            throw new Error('Step limit reached before the task was finished');
+          }
+          function connect() {
+            ws = new WebSocket(BASE.replace(/^http/, 'ws') + '/ws', { headers: auth });
+            ws.on('open', () => {
+              ws.send(JSON.stringify({ type: 'hello', workerId, taskId: task?.taskId }));
+              outbox.splice(0).forEach(s => ws.send(s));
+              if (result) send(result);
+            });
+            ws.on('message', async raw => {
+              const m = JSON.parse(raw);
+              if (m.type === 'ack' || (m.type === 'idle' && !result)) process.exit(0);
+              if (m.type === 'cancel') process.exit(0);
+              if (m.type !== 'task' || task) return;
+              task = m;
+              try { const summary = await agent(); await sync(); result = { type: 'done', success: true, summary }; }
+              catch (e) { result = { type: 'done', success: false, summary: e.message }; }
+              send(result);
+            });
+            ws.on('error', e => console.log(e.message));
+            ws.on('close', () => setTimeout(connect, 3000));
+          }
+          connect();
           EOF
-
-          echo "Generating embedding..."
-
-          HTTP_CODE=$(curl -sS \
-            -o response.json \
-            -w "%{http_code}" \
-            -X POST http://127.0.0.1:11434/api/embed \
-            -H "Content-Type: application/json" \
-            --data-binary @request.json)
-
-          echo "HTTP Status: $HTTP_CODE"
-
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "Embedding request failed:"
-            cat response.json
-            exit 1
-          fi
-
-          python3 - <<'PY'
-          import json
-
-          with open("response.json", "r") as f:
-              data = json.load(f)
-
-          embeddings = data.get("embeddings", [])
-
-          if not embeddings:
-              print("ERROR: No embeddings returned!")
-              print(json.dumps(data, indent=2))
-              raise SystemExit(1)
-
-          vector = embeddings[0]
-
-          print("\n========================================")
-          print("       QWEN3 EMBEDDING RESULT")
-          print("========================================")
-
-          print(f"\nModel: qwen3-embedding:0.6b")
-          print(f"Vector dimensions: {len(vector)}")
-          print(f"Total vectors: {len(embeddings)}")
-
-          print("\nFULL EMBEDDING VECTOR:")
-          print(json.dumps(vector))
-
-          print("\n========================================")
-          print("EMBEDDING GENERATION SUCCESSFUL!")
-          print("========================================")
-          PY
-
-      - name: Show Ollama logs on failure
-        if: failure()
-        run: |
-          echo "Ollama logs:"
-          cat ollama.log || true
-          echo "API response:"
-          cat response.json || true
+          node worker.js
